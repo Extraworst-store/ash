@@ -39,7 +39,8 @@ local SLAY_POST_EGG_MIN = 0.4
 local SLAY_POST_EGG_MAX = 0.7
 local SLAY_STUCK_SEC = 7
 local SLAY_RESPAWN_TIMEOUT = 4
-local DIRECT_TP_DIST = 120 -- jarak > 120 stud otomatis respawn + direct TP
+local DIRECT_TP_DIST = 120 -- jarak > 120 stud dari base otomatis respawn + direct TP
+local BASE_Z_THRESHOLD = -15 -- Z > -15 dianggap masih di area base/SafeZone
 local SHELL_RANGE = 40
 
 -- daftar rarity pet
@@ -543,6 +544,11 @@ local function getEggsFolder()
 	return gg and gg:FindFirstChild("Eggs")
 end
 
+local function getGuardianGroveFolder()
+	local gw = workspace:FindFirstChild("GameWorld")
+	return gw and gw:FindFirstChild("GuardianGrove")
+end
+
 local function getSafeZoneCFrame()
 	local gw = workspace:FindFirstChild("GameWorld")
 	local sz = gw and (gw:FindFirstChild("SafeZone", true) or gw:FindFirstChild("Base", true))
@@ -784,10 +790,17 @@ local function isPickUpPrompt(prompt)
 	if string.find(actTxt, "hatch", 1, true)
 		or string.find(actTxt, "skip", 1, true)
 		or string.find(actTxt, "grow", 1, true)
-		or string.find(actTxt, "menu", 1, true) then
+		or string.find(actTxt, "menu", 1, true)
+		or string.find(actTxt, "buy", 1, true)
+		or string.find(actTxt, "sell", 1, true)
+		or string.find(actTxt, "equip", 1, true)
+		or string.find(actTxt, "open", 1, true) then
 		return false
 	end
 	return string.find(actTxt, "pick", 1, true) ~= nil
+		or string.find(actTxt, "hold", 1, true) ~= nil
+		or string.find(actTxt, "steal", 1, true) ~= nil
+		or string.find(actTxt, "grab", 1, true) ~= nil
 end
 
 local function triggerPrompt(prompt)
@@ -1848,6 +1861,10 @@ local function openHub(licenseInfo)
 		if stealBusy or not act.autoSteal then return end
 		if not eggModel or not eggModel.Parent or not prompt or not prompt.Parent then return end
 		if not prompt.Enabled or not isPickUpPrompt(prompt) then return end
+		-- hanya curi pet yang muncul setelah egg pecah (abaikan egg yang masih punya HP > 0)
+		if eggModel:GetAttribute("EggType") ~= nil and (tonumber(eggModel:GetAttribute("HP")) or 0) > 0 then
+			return
+		end
 
 		local okFilter, info = targetAllowed(eggModel)
 		if not okFilter then return end
@@ -1862,33 +1879,32 @@ local function openHub(licenseInfo)
 			local targetCf = findCFrame(eggModel)
 			if not targetCf then break end
 
-			statusLbl.Text = string.format("Steal [%s] %s (%d/5)", info.zone ~= "" and info.zone or "?", eggModel.Name, attempt)
-			local hrpNow = getHrp()
-			local distToEgg = hrpNow and (targetCf.Position - hrpNow.Position).Magnitude or math.huge
-			local okTp, hitRb = false, false
-			if distToEgg > DIRECT_TP_DIST then
-				okTp = respawnDirectTp(targetCf, function() return not act.autoSteal end)
-			else
-				okTp, hitRb = validTp(targetCf, function() return not act.autoSteal end, function(sec)
-					statusLbl.Text = string.format("Rubberband jeda %.1fs...", sec)
-				end)
-			end
-			if hitRb then
-				triggerRubberbandPause("steal-go")
+			local stopFn = function() return not act.autoSteal end
+			statusLbl.Text = string.format("Steal [%s] %s (%d/5) • Respawn", info.zone ~= "" and info.zone or "?", eggModel.Name, attempt)
+			local okTp = respawnDirectTp(targetCf, stopFn, function(msg)
+				statusLbl.Text = string.format("Steal %s: %s", eggModel.Name, msg)
+			end)
+			if not okTp then
+				if stopFn() or not eggModel.Parent or not prompt.Parent then break end
 				continue
 			end
-			if not okTp then break end
 
+			task.wait(0.2)
 			pcall(function() prompt.MaxActivationDistance = 25 end)
 			triggerPrompt(prompt)
 			task.wait(0.25)
 
-			statusLbl.Text = "Delivering to SafeZone..."
-			local okBack, hitRbBack = stageTp(safeCf, function() return not act.autoSteal end, function(sec)
-				statusLbl.Text = string.format("Return jeda %.1fs...", sec)
-			end, function(stageName)
-				statusLbl.Text = string.format("Return -> lewat %s...", stageName)
-			end)
+			statusLbl.Text = "Steal • Direct TP ke SafeZone..."
+			local okBack = directTpAfterRespawn(safeCf, stopFn)
+			local hitRbBack = false
+			if not okBack and act.autoSteal then
+				statusLbl.Text = "Direct TP tertahan, fallback SafeZone..."
+				okBack, hitRbBack = stageTp(safeCf, stopFn, function(sec)
+					statusLbl.Text = string.format("Return jeda %.1fs...", sec)
+				end, function(stageName)
+					statusLbl.Text = string.format("Return -> lewat %s...", stageName)
+				end)
+			end
 			if hitRbBack then
 				triggerRubberbandPause("steal-back")
 			end
@@ -1902,7 +1918,7 @@ local function openHub(licenseInfo)
 					or (plr.Character and eggModel:IsDescendantOf(plr.Character))
 					or (eggCfNow and eggCfNow.Position.Z > 5)
 				if delivered then
-					statusLbl.Text = "Stole: " .. eggModel.Name
+					statusLbl.Text = "Stole Pet: " .. eggModel.Name
 					break
 				end
 			end
@@ -1931,7 +1947,7 @@ local function openHub(licenseInfo)
 	end
 
 	local function scanAllPrompts()
-		local folder = getEggsFolder()
+		local folder = getGuardianGroveFolder() or getEggsFolder()
 		if not folder then return end
 		for _, desc in ipairs(folder:GetDescendants()) do
 			if desc:IsA("ProximityPrompt") then
@@ -1941,7 +1957,7 @@ local function openHub(licenseInfo)
 	end
 
 	task.spawn(function()
-		local folder = getEggsFolder()
+		local folder = getGuardianGroveFolder() or getEggsFolder()
 		if folder then
 			scanAllPrompts()
 			folder.DescendantAdded:Connect(function(desc)
@@ -2013,9 +2029,10 @@ local function openHub(licenseInfo)
 						end
 
 						if sameTargetCount >= 3 then
-							statusLbl.Text = "Stuck 3x, respawning..."
-							autoRespawn()
+							statusLbl.Text = "Target stuck, ganti target..."
+							lastTarget = nil
 							sameTargetCount = 0
+							task.wait(0.5)
 						else
 							local cf = findCFrame(egg)
 							if cf then
@@ -2025,15 +2042,22 @@ local function openHub(licenseInfo)
 								local stopFn = function()
 									return (not act.autoBreak) or stealBusy or breakSession ~= sid
 								end
-								local dist = (destCf.Position - hrp.Position).Magnitude
+								local inBase = (hrp.Position.Z > BASE_Z_THRESHOLD)
 								local okTp, hitRb = false, false
 
 								if justRespawned then
 									justRespawned = false
-									statusLbl.Text = string.format("Direct TP -> %s (%s)", egg.Name, zoneTag)
-									okTp = directTpAfterRespawn(destCf, stopFn)
-								elseif dist > DIRECT_TP_DIST then
-									statusLbl.Text = string.format("Respawn TP -> %s (%s)", egg.Name, zoneTag)
+									if inBase then
+										statusLbl.Text = string.format("Direct TP -> %s (%s)", egg.Name, zoneTag)
+										okTp = directTpAfterRespawn(destCf, stopFn)
+									else
+										statusLbl.Text = string.format("Go -> %s (%s)", egg.Name, zoneTag)
+										okTp, hitRb = validTp(destCf, stopFn, function(sec)
+											statusLbl.Text = string.format("Break jeda %.1fs...", sec)
+										end)
+									end
+								elseif inBase then
+									statusLbl.Text = string.format("Base -> Respawn TP %s (%s)", egg.Name, zoneTag)
 									okTp = respawnDirectTp(destCf, stopFn, function(msg)
 										statusLbl.Text = string.format("%s (%s): %s", egg.Name, zoneTag, msg)
 									end)
@@ -2042,11 +2066,6 @@ local function openHub(licenseInfo)
 									okTp, hitRb = validTp(destCf, stopFn, function(sec)
 										statusLbl.Text = string.format("Break jeda %.1fs...", sec)
 									end)
-									if hitRb and act.autoBreak and breakSession == sid and not stealBusy then
-										statusLbl.Text = "Rubberband -> Respawn TP..."
-										okTp = respawnDirectTp(destCf, stopFn)
-										hitRb = false
-									end
 								end
 
 								if hitRb then
@@ -2088,8 +2107,7 @@ local function openHub(licenseInfo)
 											lastHp = curHp
 											lastHpTime = os.clock()
 										elseif (os.clock() - lastHpTime) >= SLAY_STUCK_SEC then
-											statusLbl.Text = "Egg HP stuck 7s, respawning..."
-											autoRespawn()
+											statusLbl.Text = "Egg HP stuck 7s, pindah target..."
 											break
 										end
 
@@ -2176,33 +2194,39 @@ local function openHub(licenseInfo)
 			if not act.autoSteal then
 				stealBusy = false
 			end
-			statusLbl.Text = "Auto Break ON • Respawning..."
 			task.spawn(function()
 				local stopFn = function() return (not act.autoBreak) or breakSession ~= sid end
-				local okSpawn = autoRespawn(stopFn)
-				if not okSpawn or stopFn() then return end
-
 				local hrp = getHrp()
-				local egg = hrp and findNearestFilteredEgg(hrp) or nil
-				if egg then
-					local cf = findCFrame(egg)
-					if cf then
-						local radius = tonumber(egg:GetAttribute("HitRadius")) or 4
-						statusLbl.Text = "Direct TP -> " .. egg.Name
-						directTpAfterRespawn(cf * CFrame.new(0, 0, radius), stopFn)
-					end
-				else
-					local selArea = getFirstSelectedArea()
-					if selArea then
-						statusLbl.Text = "Direct TP -> Area " .. selArea.id
-						directTpAfterRespawn(getAreaCFrame(selArea.id, selArea.z), stopFn)
-						task.wait(0.4)
+				local didRespawn = false
+
+				if not hrp or hrp.Position.Z > BASE_Z_THRESHOLD then
+					statusLbl.Text = "Auto Break ON • Respawning dari Base..."
+					local okSpawn = autoRespawn(stopFn)
+					if not okSpawn or stopFn() then return end
+					didRespawn = true
+
+					hrp = getHrp()
+					local egg = hrp and findNearestFilteredEgg(hrp) or nil
+					if egg then
+						local cf = findCFrame(egg)
+						if cf then
+							local radius = tonumber(egg:GetAttribute("HitRadius")) or 4
+							statusLbl.Text = "Direct TP -> " .. egg.Name
+							directTpAfterRespawn(cf * CFrame.new(0, 0, radius), stopFn)
+						end
+					else
+						local selArea = getFirstSelectedArea()
+						if selArea then
+							statusLbl.Text = "Direct TP -> Area " .. selArea.id
+							directTpAfterRespawn(getAreaCFrame(selArea.id, selArea.z), stopFn)
+							task.wait(0.4)
+						end
 					end
 				end
 
 				if act.autoBreak and breakSession == sid then
-					statusLbl.Text = "Auto Break ON (Respawn Direct TP)"
-					breakLoop(sid, true)
+					statusLbl.Text = "Auto Break ON"
+					breakLoop(sid, didRespawn)
 				end
 			end)
 		else
